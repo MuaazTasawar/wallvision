@@ -8,6 +8,13 @@ updates:
     directory: /frontend
     schedule: { interval: monthly }
     groups: { frontend: { patterns: ["*"] } }
+    ignore:
+      # Tailwind 4 needs a migration of the PostCSS and theme setup.
+      - dependency-name: tailwindcss
+        update-types: [version-update:semver-major]
+      # eslint-config-next still uses plugins that support ESLint 9 at most.
+      - dependency-name: eslint
+        update-types: [version-update:semver-major]
   - package-ecosystem: github-actions
     directory: /
     schedule: { interval: monthly }
