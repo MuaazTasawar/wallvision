@@ -1,61 +1,102 @@
 'use client'
 
-import { useState, useRef } from 'react'
+import { useState } from 'react'
 
-export default function DatasetUploader({ onUpload, loading }) {
-  const [dragOver, setDragOver] = useState(false)
+const FIELDS = [
+  { key: 'num_chirps', label: 'Chirps per frame', min: 16, max: 512, step: 1 },
+  { key: 'num_samples', label: 'Samples per chirp', min: 64, max: 1024, step: 1 },
+  { key: 'frame_rate_hz', label: 'Frames per second', min: 1, max: 200, step: 'any' },
+  { key: 'sample_rate_mhz', label: 'ADC rate (MHz)', min: 1, max: 20, step: 'any' },
+  { key: 'bandwidth_ghz', label: 'Bandwidth (GHz)', min: 0.1, max: 4, step: 'any' },
+  { key: 'center_freq_ghz', label: 'Centre (GHz)', min: 24, max: 81, step: 'any' },
+  { key: 'chirp_duration_us', label: 'Chirp time (µs)', min: 10, max: 500, step: 'any' },
+]
+
+const DEFAULTS = {
+  num_chirps: 128,
+  num_samples: 256,
+  frame_rate_hz: 20,
+  sample_rate_mhz: 4,
+  bandwidth_ghz: 1,
+  center_freq_ghz: 77,
+  chirp_duration_us: 64,
+  iq_order: 'iq',
+}
+/** What backend/tools/make_capture.py writes. */
+const SAMPLE = { ...DEFAULTS, num_chirps: 16, num_samples: 64, sample_rate_mhz: 1 }
+
+export default function DatasetUploader({ onUpload, busy }) {
   const [file, setFile] = useState(null)
-  const [numChirps, setNumChirps] = useState(128)
-  const [numSamples, setNumSamples] = useState(256)
-  const inputRef = useRef(null)
+  const [settings, setSettings] = useState(DEFAULTS)
+  const [dragOver, setDragOver] = useState(false)
 
-  const handleDrop = (e) => {
-    e.preventDefault()
-    setDragOver(false)
-    const dropped = e.dataTransfer.files?.[0]
-    if (dropped) setFile(dropped)
-  }
-
-  const handleSubmit = () => {
-    if (!file) return
-    onUpload(file, { num_chirps: numChirps, num_samples: numSamples })
-  }
+  const change = (key, value) => setSettings((previous) => ({ ...previous, [key]: value }))
 
   return (
-    <div className="card">
-      <div className="card-title">TI mmWave Dataset</div>
-      <div className="card-subtitle">Upload a raw DCA1000 .bin capture</div>
+    <form
+      className="card"
+      onSubmit={(e) => {
+        e.preventDefault()
+        if (file) onUpload(file, settings)
+      }}
+    >
+      <h2 className="card-title">Radar capture</h2>
+      <p className="card-subtitle">Raw .bin file of a TI DCA1000 board, one receive channel</p>
 
-      <div
+      <label
+        className={`dropzone ${dragOver ? 'over' : ''}`}
         onDragOver={(e) => { e.preventDefault(); setDragOver(true) }}
         onDragLeave={() => setDragOver(false)}
-        onDrop={handleDrop}
-        onClick={() => inputRef.current?.click()}
-        className="rounded-xl p-6 text-center cursor-pointer transition-colors text-[0.82rem]"
-        style={{
-          border: `1.5px dashed ${dragOver ? 'var(--accent)' : 'var(--border)'}`,
-          background: dragOver ? 'var(--surface)' : 'transparent',
-          color: 'var(--text-dim)',
+        onDrop={(e) => {
+          e.preventDefault()
+          setDragOver(false)
+          if (e.dataTransfer.files[0]) setFile(e.dataTransfer.files[0])
         }}
       >
-        <input ref={inputRef} type="file" accept=".bin" className="hidden" onChange={(e) => setFile(e.target.files?.[0] ?? null)} />
-        {file ? file.name : 'Drop a .bin capture here, or click to browse'}
+        <input
+          type="file" accept=".bin" className="sr-only"
+          aria-label="Capture file"
+          onChange={(e) => setFile(e.target.files[0] ?? null)}
+        />
+        {file ? (
+          <>
+            <span className="font-semibold break-all">{file.name}</span>
+            <span className="dim block mt-1">{(file.size / 2 ** 20).toFixed(1)} MB</span>
+          </>
+        ) : 'Drop a .bin file here, or click to choose one'}
+      </label>
+
+      <p className="dim text-[0.75rem] mt-4 mb-2">
+        The file does not say how it was recorded, so these have to match your board.{' '}
+        <button type="button" className="underline" onClick={() => setSettings(SAMPLE)}>
+          Use the sample capture settings
+        </button>
+      </p>
+      <div className="grid grid-cols-2 gap-3">
+        {FIELDS.map(({ key, label, ...limits }) => (
+          <label key={key} className="text-[0.72rem]">
+            <span className="dim block mb-1">{label}</span>
+            <input
+              type="number" required className="text-input" value={settings[key]} {...limits}
+              onChange={(e) => change(key, e.target.value)}
+            />
+          </label>
+        ))}
+        <label className="text-[0.72rem]">
+          <span className="dim block mb-1">Sample order</span>
+          <select
+            className="text-input" value={settings.iq_order}
+            onChange={(e) => change('iq_order', e.target.value)}
+          >
+            <option value="iq">I Q I Q</option>
+            <option value="iiqq">I I Q Q</option>
+          </select>
+        </label>
       </div>
 
-      <div className="grid grid-cols-2 gap-3 mt-4">
-        <div>
-          <div className="text-[0.72rem] mb-1" style={{ color: 'var(--text-dim)' }}>Num Chirps</div>
-          <input type="number" value={numChirps} onChange={(e) => setNumChirps(parseInt(e.target.value) || 0)} className="text-input" />
-        </div>
-        <div>
-          <div className="text-[0.72rem] mb-1" style={{ color: 'var(--text-dim)' }}>Num Samples</div>
-          <input type="number" value={numSamples} onChange={(e) => setNumSamples(parseInt(e.target.value) || 0)} className="text-input" />
-        </div>
-      </div>
-
-      <button className="btn-primary w-full mt-4" disabled={!file || loading} onClick={handleSubmit}>
-        {loading ? 'Processing...' : 'Process Dataset'}
+      <button className="btn-primary w-full mt-4" disabled={!file || busy !== null}>
+        {busy === 'upload' ? 'Processing…' : 'Process capture'}
       </button>
-    </div>
+    </form>
   )
 }
