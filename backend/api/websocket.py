@@ -1,146 +1,112 @@
 """
-WebSocket Live Pipeline Streamer
-===================================
-  WS /ws/radar-stream
+Live pipeline
+=============
+    WS /ws/radar-stream
 
-Streams the DSP pipeline stage-by-stage so the frontend can animate
-"Chirp generated -> Range FFT -> Doppler FFT -> CFAR -> Micro-Doppler ->
-Vitals" exactly as described in the WallVision wow moment.
-
-Client sends a JSON ChirpConfigRequest-shaped message to start a run.
-Server pushes one JSON message per pipeline stage, then a final
-"complete" message with the full RadarFrameResponse-equivalent payload.
+The client sends the same JSON as for POST /api/simulate. The server answers with
+one "step" message per stage as it finishes, then "complete". A problem is
+answered with "error", and the connection stays open for the next run.
 """
 
 import asyncio
-import json
-from fastapi import APIRouter, WebSocket, WebSocketDisconnect
+from urllib.parse import urlsplit
 
-from core.chirp_simulator import (
-    ChirpConfig, TargetConfig, simulate_frame, simulate_vital_sign_phase_sequence,
-)
-from core.range_doppler import compute_range_doppler
-from core.cfar import os_cfar_2d
-from core.micro_doppler import compute_cwt_spectrogram
-from core.vital_signs import extract_vital_signs
+from fastapi import APIRouter, WebSocket, WebSocketDisconnect, status
+from pydantic import ValidationError
+
+from api.limits import ServerBusy, timed
+from api.observability import STAGE_SECONDS, WS_CONNECTIONS, logger
+from core.pipeline import SimulatedSource, run_stages
 from models.schemas import ChirpConfigRequest
 
 router = APIRouter()
 
+MAX_MESSAGE_CHARS = 16 * 1024
 
-async def _send_step(ws: WebSocket, step_index: int, name: str, payload: dict):
-    await ws.send_json({
-        "type":  "step",
-        "index": step_index,
-        "name":  name,
-        "data":  payload,
-    })
-    await asyncio.sleep(0.15)  # small delay so the frontend can visibly animate each stage
+
+def _origin_allowed(websocket: WebSocket, allowed: list[str]) -> bool:
+    """Browsers do not apply CORS to WebSockets, so the server has to check."""
+    origin = websocket.headers.get("origin")
+    if origin is None:  # not a browser
+        return True
+    return origin in allowed or urlsplit(origin).netloc == websocket.headers.get("host")
+
+
+def _describe(error: ValidationError) -> str:
+    parts = []
+    for e in error.errors():
+        field = ".".join(str(part) for part in e["loc"])
+        parts.append(f"{field}: {e['msg']}" if field else e["msg"])
+    return "; ".join(parts)
+
+
+async def _run(websocket: WebSocket, request: ChirpConfigRequest) -> None:
+    state = websocket.app.state
+    source = SimulatedSource(
+        request.chirp_config(), request.target_config(), request.snr_db, request.seed
+    )
+    stages = run_stages(source, request.processing_config())
+    summary = {}
+    for index in range(6):
+        job = timed(STAGE_SECONDS.labels(str(index)).observe, lambda: next(stages))
+        stage = await state.jobs.run(job)
+        await websocket.send_json(
+            {"type": "step", "index": stage.index, "name": stage.name, "data": stage.data}
+        )
+        if stage.name == "OS-CFAR Detection":
+            summary["num_detections"] = len(stage.data["detections"])
+        elif stage.name == "Vital Sign Extraction":
+            summary["vital_signs_status"] = stage.data["vital_signs_status"]
+        # Leaves time to follow the stages on screen.
+        await asyncio.sleep(state.settings.ws_stage_delay_ms / 1000)
+    await websocket.send_json({"type": "complete", "summary": summary})
+
+
+async def _serve(websocket: WebSocket) -> None:
+    idle_timeout = websocket.app.state.settings.ws_idle_timeout_s
+    while True:
+        try:
+            async with asyncio.timeout(idle_timeout):
+                text = await websocket.receive_text()
+        except TimeoutError:
+            await websocket.close(status.WS_1000_NORMAL_CLOSURE, "Idle for too long")
+            return
+        if len(text) > MAX_MESSAGE_CHARS:
+            await websocket.close(status.WS_1009_MESSAGE_TOO_BIG)
+            return
+
+        try:
+            await _run(websocket, ChirpConfigRequest.model_validate_json(text))
+        except ValidationError as error:
+            await websocket.send_json({"type": "error", "message": _describe(error)})
+        except ServerBusy:
+            message = "The server is busy. Try again in a moment."
+            await websocket.send_json({"type": "error", "message": message})
+        except WebSocketDisconnect:
+            raise
+        except Exception:
+            logger.exception("Live pipeline failed")
+            message = "The pipeline failed unexpectedly."
+            await websocket.send_json({"type": "error", "message": message})
 
 
 @router.websocket("/ws/radar-stream")
-async def radar_stream(websocket: WebSocket):
-    await websocket.accept()
+async def radar_stream(websocket: WebSocket) -> None:
+    state = websocket.app.state
+    if not _origin_allowed(websocket, state.settings.allowed_origins):
+        await websocket.close(status.WS_1008_POLICY_VIOLATION)
+        return
+    if state.ws_connections >= state.settings.ws_max_connections:
+        await websocket.close(status.WS_1013_TRY_AGAIN_LATER)
+        return
+
+    state.ws_connections += 1
+    WS_CONNECTIONS.inc()
     try:
-        while True:
-            raw = await websocket.receive_text()
-            try:
-                payload = json.loads(raw)
-                req = ChirpConfigRequest(**payload)
-            except Exception as e:
-                await websocket.send_json({"type": "error", "message": f"Invalid config: {e}"})
-                continue
-
-            config = ChirpConfig(
-                bandwidth=req.bandwidth_ghz * 1e9,
-                center_freq=req.center_freq_ghz * 1e9,
-                chirp_duration=req.chirp_duration_us * 1e-6,
-                num_chirps=req.num_chirps,
-                num_samples=req.num_samples,
-                sample_rate=req.sample_rate_mhz * 1e6,
-            )
-            target = TargetConfig(
-                range_m=req.target_range_m,
-                velocity_mps=req.target_velocity_mps,
-                breathing_rate_hz=req.breathing_rate_bpm / 60.0,
-                breathing_amplitude_m=req.breathing_amplitude_mm / 1000.0,
-                enable_heartbeat=req.enable_heartbeat,
-            )
-
-            # ── Step 0: Chirp generation ────────────────────────────────────────
-            frame = simulate_frame(config, target, snr_db=req.snr_db, rng_seed=None)
-            await _send_step(websocket, 0, "Chirp Generation", {
-                "status": f"Generated {config.num_chirps} chirps x {config.num_samples} samples",
-            })
-
-            # ── Step 1+2: Range FFT + Doppler FFT (combined internally) ─────────
-            rd = compute_range_doppler(frame, config, window_type=req.window_type)
-            await _send_step(websocket, 1, "Range FFT", {
-                "range_profile_db": rd["range_profile_db"],
-                "range_axis":       rd["range_axis"],
-            })
-            await _send_step(websocket, 2, "Doppler FFT", {
-                "range_doppler_db": rd["range_doppler_db"],
-                "range_axis":       rd["range_axis"],
-                "velocity_axis":    rd["velocity_axis"],
-            })
-
-            # ── Step 3: CFAR ──────────────────────────────────────────────────────
-            detections_raw = os_cfar_2d(
-                rd["rd_linear"], guard_cells=req.cfar_guard_cells,
-                training_cells=req.cfar_training_cells, pfa=req.cfar_pfa,
-            )
-            detections = [{
-                "range_bin": d["range_bin"], "doppler_bin": d["doppler_bin"],
-                "snr_db": d["snr_db"],
-                "range_m": rd["range_axis"][d["range_bin"]] if d["range_bin"] < len(rd["range_axis"]) else 0.0,
-                "velocity_mps": rd["velocity_axis"][d["doppler_bin"]] if d["doppler_bin"] < len(rd["velocity_axis"]) else 0.0,
-            } for d in detections_raw]
-
-            await _send_step(websocket, 3, "OS-CFAR Detection", {"detections": detections})
-
-            # ── Step 4+5: Micro-Doppler + Vitals (only if a target was found) ──────
-            vitals_payload = None
-            cwt_payload = None
-            if detections:
-                top = max(detections, key=lambda d: d["snr_db"])
-                target_for_vitals = TargetConfig(
-                    range_m=top["range_m"],
-                    breathing_rate_hz=req.breathing_rate_bpm / 60.0,
-                    breathing_amplitude_m=req.breathing_amplitude_mm / 1000.0,
-                    enable_heartbeat=req.enable_heartbeat,
-                )
-                seq = simulate_vital_sign_phase_sequence(
-                    target_for_vitals, duration_s=10.0, frame_rate_hz=20.0, rng_seed=None,
-                )
-                cwt = compute_cwt_spectrogram(seq["phase_signal"], seq["fs"])
-                vitals = extract_vital_signs(seq["phase_signal"], seq["fs"])
-
-                cwt_payload = {
-                    "cwt_power_db":   cwt["cwt_power_db"],
-                    "time_axis":      cwt["time_axis"],
-                    "frequency_axis_bpm": cwt["frequency_axis_bpm"],
-                }
-                vitals_payload = {
-                    "breathing_rate_bpm":  vitals["breathing_rate_bpm"],
-                    "heart_rate_bpm":      vitals["heart_rate_bpm"],
-                    "vital_signs_detected": vitals["vital_signs_detected"],
-                    "phase_signal":        vitals["phase_signal"],
-                    "breathing_signal":    vitals["breathing_signal"],
-                }
-
-                await _send_step(websocket, 4, "Micro-Doppler CWT", cwt_payload)
-                await _send_step(websocket, 5, "Vital Sign Extraction", vitals_payload)
-
-            # ── Final: complete ───────────────────────────────────────────────────
-            await websocket.send_json({
-                "type": "complete",
-                "summary": {
-                    "target_detected": len(detections) > 0,
-                    "num_detections":  len(detections),
-                    "vitals":          vitals_payload,
-                },
-            })
-
+        await websocket.accept()
+        await _serve(websocket)
     except WebSocketDisconnect:
         pass
+    finally:
+        state.ws_connections -= 1
+        WS_CONNECTIONS.dec()
