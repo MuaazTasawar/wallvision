@@ -1,33 +1,36 @@
 'use client'
 
-import { useState, useEffect, useCallback } from 'react'
+import { useCallback, useSyncExternalStore } from 'react'
 
-/**
- * Light/dark theme toggle. Persists choice to localStorage and
- * toggles the `dark` class on <html> (Tailwind darkMode: 'class').
- * Defaults to the user's OS preference on first load.
- */
+export const THEME_KEY = 'wallvision-theme'
+
+/** Runs in <head> before the first paint, so the page never flashes in the wrong theme. */
+export const THEME_SCRIPT = `
+try { var t = localStorage.getItem('${THEME_KEY}') } catch (e) {}
+if (t ? t === 'dark' : matchMedia('(prefers-color-scheme: dark)').matches)
+  document.documentElement.classList.add('dark')
+`
+
+function subscribe(onChange) {
+  const observer = new MutationObserver(onChange)
+  observer.observe(document.documentElement, { attributeFilter: ['class'] })
+  return () => observer.disconnect()
+}
+
+const current = () => (document.documentElement.classList.contains('dark') ? 'dark' : 'light')
+
 export function useTheme() {
-  const [theme, setTheme] = useState('light')
-  const [mounted, setMounted] = useState(false)
-
-  useEffect(() => {
-    const stored = window.localStorage.getItem('wallvision-theme')
-    const systemDark = window.matchMedia('(prefers-color-scheme: dark)').matches
-    const initial = stored || (systemDark ? 'dark' : 'light')
-    setTheme(initial)
-    document.documentElement.classList.toggle('dark', initial === 'dark')
-    setMounted(true)
-  }, [])
+  const theme = useSyncExternalStore(subscribe, current, () => 'light')
 
   const toggleTheme = useCallback(() => {
-    setTheme((prev) => {
-      const next = prev === 'light' ? 'dark' : 'light'
-      document.documentElement.classList.toggle('dark', next === 'dark')
-      window.localStorage.setItem('wallvision-theme', next)
-      return next
-    })
+    const next = current() === 'dark' ? 'light' : 'dark'
+    document.documentElement.classList.toggle('dark', next === 'dark')
+    try {
+      localStorage.setItem(THEME_KEY, next)
+    } catch {
+      // Storage can be blocked. The theme then lasts until the page is closed.
+    }
   }, [])
 
-  return { theme, toggleTheme, mounted }
+  return { theme, toggleTheme }
 }

@@ -1,314 +1,183 @@
 """
-OS-CFAR Detector (Ordered Statistics CFAR)
-==========================================
-Detects targets in a 2D Range-Doppler map by adaptively estimating
-the noise floor around each cell under test (CUT) using its neighbours.
+OS-CFAR detection (ordered statistics, constant false alarm rate)
+=================================================================
+Every cell of the Range-Doppler power map is compared with the noise around it,
+measured along the range axis:
 
-Algorithm (1D per row, applied across the full 2D map)
-───────────────────────────────────────────────────────
-For each CUT at (d, r):
+    [ training | guard | CUT | guard | training ]
 
-  1.  Collect training cells in a window around CUT,
-      excluding guard cells immediately adjacent to CUT.
+The k-th smallest of the M training cells is the noise estimate z. Unlike an
+average, it is not disturbed by a second target among the training cells. A cell
+is a detection when its power exceeds α·z. For noise with exponentially
+distributed power (a square-law detector), α follows from the false alarm rate:
 
-        [TC TC TC | GC GC | CUT | GC GC | TC TC TC]
-         ◄──TC──►  ◄─GC─►         ◄─GC─►  ◄──TC──►
+    Pfa = Π_{i=0}^{k−1} (M − i) / (M − i + α)
 
-  2.  Sort the M training-cell magnitudes.
+The formula expects independent cells, but a window function correlates
+neighbours in range. M and k are therefore divided by the square root of
+1 + 2·Σ|ρ|², with ρ the correlation between cells. The square root is an
+empirical fit: with 8 training cells per side, the measured rate is within 10 %
+of the setting for a Hann window (see tests/test_core.py).
 
-  3.  OS estimate: use the K-th largest (K = ceil(k_rank × M)).
-      OS-CFAR is robust to multiple targets in the training window
-      (unlike CA-CFAR which averages all training cells).
+Near the edges of the map, missing training cells are taken from the other side,
+so close targets are detected too and M is the same everywhere.
 
-  4.  Threshold = α × z_K
-      where α is derived from the desired PFA:
-          PFA ≈ C(M,K) × (1 + α)^(−(M−K+1)) × product term
-      In practice we use the simplified scalar:
-          α = K × (PFA^(−1/K) − 1)      [common approximation]
+One target lights up several cells: its main lobe, and the sidelobes of the
+window functions. Both are removed afterwards.
 
-  5.  Detection: CUT > threshold
-
-Post-processing
-───────────────
-  Non-Maximum Suppression (NMS): among overlapping detections within
-  radius r, keep only the local maximum to avoid clustered duplicates.
-
-References
-──────────
-  Richards, M.A. (2014). Fundamentals of Radar Signal Processing, 2nd ed.
-  Rohling, H. (1983). Radar CFAR Thresholding in Clutter and Multiple
-    Target Situations. IEEE Trans. AES-19(4).
+H. Rohling, "Radar CFAR Thresholding in Clutter and Multiple Target Situations",
+IEEE Trans. AES-19(4), 1983.
 """
 
+from dataclasses import dataclass
+from functools import lru_cache
+
 import numpy as np
-from typing import List
+from scipy.optimize import brentq
+from scipy.special import gammaln
+
+from .range_doppler import make_window
+
+K_RANK = 0.75
+MAX_DETECTIONS = 50
+MAIN_LOBE_RANGE_BINS = 3
+MAIN_LOBE_DOPPLER_BINS = 2
+SIDELOBE_MARGIN_DB = 6.0
+_CHUNK_ROWS = 64
 
 
-# ── Threshold factor ───────────────────────────────────────────────────────────
-
-def _cfar_alpha(k: int, pfa: float) -> float:
-    """
-    Compute OS-CFAR threshold multiplier α.
-
-    Simplified closed-form approximation (Rohling 1983):
-        α = K · (PFA^(−1/K) − 1)
-
-    Parameters
-    ----------
-    k   : rank index (number of training cells used as noise estimate)
-    pfa : desired probability of false alarm
-
-    Returns
-    -------
-    alpha : float  (multiply by noise estimate to get detection threshold)
-    """
-    if k <= 0:
-        return 1.0
-    return float(k) * (pfa ** (-1.0 / k) - 1.0)
+@dataclass(frozen=True)
+class Detection:
+    range_bin: int
+    doppler_bin: int
+    snr_db: float
+    power: float
 
 
-# ── 2D OS-CFAR ────────────────────────────────────────────────────────────────
+@lru_cache(maxsize=256)
+def cfar_alpha(num_training: float, k: float, pfa: float) -> float:
+    """Threshold factor for the false alarm rate `pfa`. The counts may be fractions."""
+    m = num_training
+
+    def log_error(alpha: float) -> float:
+        # The product above, written with gamma functions.
+        log_pfa = gammaln(m + 1) - gammaln(m - k + 1)
+        log_pfa += gammaln(m - k + alpha + 1) - gammaln(m + alpha + 1)
+        return float(log_pfa - np.log(pfa))
+
+    upper = 1.0
+    while log_error(upper) > 0:
+        upper *= 2.0
+    return float(brentq(log_error, 0.0, upper))
+
+
+@lru_cache(maxsize=8)
+def _correlation_factor(window_type: str) -> float:
+    """How many times fewer independent cells there are than training cells."""
+    weights = make_window(window_type, 256) ** 2
+    correlation = np.abs(np.fft.fft(weights)[1:8]) / weights.sum()
+    return float(np.sqrt(1.0 + 2.0 * np.sum(correlation**2)))
+
+
+def _training_indices(num_range: int, guard: int, training: int) -> np.ndarray:
+    """Indices of the training cells for every range bin, shape (num_range, M)."""
+    per_side = min(training, (num_range - 2 * guard - 1) // 2)
+    if per_side < 1:
+        raise ValueError("Too few range bins for the CFAR window.")
+    rows = []
+    for cut in range(num_range):
+        left_available = max(0, cut - guard)
+        right_available = max(0, num_range - (cut + guard + 1))
+        left = min(per_side, left_available)
+        right = min(2 * per_side - left, right_available)
+        left = 2 * per_side - right
+        rows.append(
+            np.r_[cut - guard - left : cut - guard, cut + guard + 1 : cut + guard + 1 + right]
+        )
+    return np.array(rows)
+
 
 def os_cfar_2d(
-    rd_map:         np.ndarray,
-    guard_cells:    int   = 2,
-    training_cells: int   = 8,
-    k_rank:         float = 0.75,
-    pfa:            float = 1e-4,
-) -> List[dict]:
-    """
-    2D Ordered Statistics CFAR on the Range-Doppler magnitude map.
-
-    The sliding window moves across every (doppler, range) cell.
-    Training cells are taken from a 1D strip along the range axis
-    (constant Doppler row) — this is range-only CFAR, which is
-    appropriate here because target velocities are small (≈ 0 m/s)
-    and most energy is concentrated in a single Doppler bin.
-
-    Parameters
-    ----------
-    rd_map         : 2D float ndarray (num_doppler, num_range) — LINEAR magnitude
-    guard_cells    : guard cells each side of CUT (exclude from training)
-    training_cells : training cells each side of guard region
-    k_rank         : fraction of training cells to use as OS estimate (0–1)
-    pfa            : desired probability of false alarm
-
-    Returns
-    -------
-    detections : list of dicts, each containing:
-        range_bin   : int
-        doppler_bin : int
-        snr_db      : float
-        power       : float   (raw linear magnitude of CUT)
-        threshold   : float   (detection threshold applied)
-    """
-    n_doppler, n_range = rd_map.shape
-
-    gc     = guard_cells
-    tc     = training_cells
-    margin = gc + tc          # total one-sided window extent
-
-    # Number of training cells per side × 2 sides
-    m = training_cells * 2
-    k = max(1, int(np.ceil(k_rank * m)))
-    alpha = _cfar_alpha(k, pfa)
-
-    detections: List[dict] = []
-
-    # Iterate over valid cells (skip border where window would exceed map)
-    for d_idx in range(n_doppler):
-        for r_idx in range(margin, n_range - margin):
-
-            cut = rd_map[d_idx, r_idx]
-
-            # ── Collect training cells (range axis, same Doppler row) ──────────
-            # Left training window: [r_idx - margin : r_idx - gc]
-            left_cells  = rd_map[d_idx, r_idx - margin : r_idx - gc]
-            # Right training window: [r_idx + gc + 1 : r_idx + margin + 1]
-            right_cells = rd_map[d_idx, r_idx + gc + 1 : r_idx + margin + 1]
-
-            training = np.concatenate([left_cells, right_cells])
-            if training.size == 0:
-                continue
-
-            # ── OS estimate: K-th order statistic ─────────────────────────────
-            sorted_training = np.sort(training)
-            k_idx           = min(k - 1, len(sorted_training) - 1)
-            noise_estimate  = sorted_training[k_idx]
-
-            if noise_estimate < 1e-15:
-                continue
-
-            threshold = alpha * noise_estimate
-
-            if cut > threshold:
-                snr_db = 20.0 * np.log10(cut / noise_estimate)
-                detections.append({
-                    "range_bin":   int(r_idx),
-                    "doppler_bin": int(d_idx),
-                    "snr_db":      float(snr_db),
-                    "power":       float(cut),
-                    "threshold":   float(threshold),
-                })
-
-    # ── Non-Maximum Suppression ────────────────────────────────────────────────
-    return _nms(detections, nms_range_radius=3, nms_doppler_radius=2)
+    power: np.ndarray,
+    guard_cells: int = 2,
+    training_cells: int = 8,
+    pfa: float = 1e-6,
+    window_type: str = "hann",
+) -> list[Detection]:
+    """Detections in a (doppler × range) power map, strongest first."""
+    doppler_bins, range_bins, noise = cfar_candidates(
+        power, guard_cells, training_cells, pfa, window_type
+    )
+    return _remove_duplicates(doppler_bins, range_bins, power, noise, window_type)
 
 
-# ── Non-Maximum Suppression ────────────────────────────────────────────────────
+def cfar_candidates(
+    power: np.ndarray, guard_cells: int, training_cells: int, pfa: float, window_type: str
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """All cells above the threshold: (doppler bins, range bins, noise power)."""
+    indices = _training_indices(power.shape[1], guard_cells, training_cells)
+    m = indices.shape[1]
+    k = max(1, int(np.ceil(K_RANK * m)))
+    factor = _correlation_factor(window_type)
+    alpha = cfar_alpha(m / factor, k / factor, pfa)
+    # The k-th smallest of M exponential values is this multiple of the mean.
+    order_bias = float(np.sum(1.0 / (m - np.arange(k))))
 
-def _nms(
-    detections:         List[dict],
-    nms_range_radius:   int = 3,
-    nms_doppler_radius: int = 2,
-) -> List[dict]:
-    """
-    Suppress duplicate detections within a neighbourhood.
+    found_d, found_r, found_noise = [], [], []
+    for start in range(0, power.shape[0], _CHUNK_ROWS):
+        chunk = power[start : start + _CHUNK_ROWS]
+        z = np.partition(chunk[:, indices], k - 1, axis=2)[:, :, k - 1]
+        d, r = np.nonzero((chunk > alpha * z) & (z > 0))
+        found_d.append(d + start)
+        found_r.append(r)
+        found_noise.append(z[d, r] / order_bias)
+    return np.concatenate(found_d), np.concatenate(found_r), np.concatenate(found_noise)
 
-    Sort detections by descending power.  For the strongest detection,
-    mark all weaker candidates within (nms_range_radius, nms_doppler_radius)
-    as suppressed.  Repeat for the next unsuppressed candidate.
 
-    Returns only unsuppressed detections, still sorted by descending power.
-    """
-    if not detections:
-        return []
+def _sidelobe_level(distance: np.ndarray, window_type: str, main_lobe: int) -> np.ndarray:
+    """Upper bound of a window's response, in power, `distance` bins from the peak."""
+    d = np.maximum(distance - 0.5, main_lobe)  # the peak may lie between two bins
+    if window_type == "rectangular":
+        amplitude = 1.0 / (np.pi * d)
+    elif window_type == "blackman":
+        amplitude = np.full(d.shape, 10 ** (-58 / 20))
+    else:
+        amplitude = 1.0 / (np.pi * d * (d**2 - 1.0))
+    margin = 10 ** (SIDELOBE_MARGIN_DB / 10)
+    return np.where(distance <= main_lobe, 1.0, np.minimum(1.0, amplitude**2 * margin))
 
-    # Sort by power descending so we always keep the strongest in a cluster
-    sorted_dets = sorted(detections, key=lambda x: x["power"], reverse=True)
 
-    suppressed = [False] * len(sorted_dets)
-    kept: List[dict] = []
+def _remove_duplicates(
+    d_bins: np.ndarray,
+    r_bins: np.ndarray,
+    power: np.ndarray,
+    noise: np.ndarray,
+    window_type: str,
+) -> list[Detection]:
+    """Keep the strongest cell of each target; drop its main lobe and sidelobes."""
+    num_doppler = power.shape[0]
+    cell_power = power[d_bins, r_bins]
+    alive = np.ones(len(cell_power), dtype=bool)
+    kept: list[Detection] = []
 
-    for i, det_i in enumerate(sorted_dets):
-        if suppressed[i]:
+    for i in np.argsort(cell_power)[::-1]:
+        if not alive[i]:
             continue
-        kept.append(det_i)
-        # Suppress weaker neighbours
-        for j in range(i + 1, len(sorted_dets)):
-            if suppressed[j]:
-                continue
-            det_j = sorted_dets[j]
-            dr = abs(det_i["range_bin"]   - det_j["range_bin"])
-            dd = abs(det_i["doppler_bin"] - det_j["doppler_bin"])
-            if dr <= nms_range_radius and dd <= nms_doppler_radius:
-                suppressed[j] = True
-
-    return kept
-
-
-# ── Threshold map (for visualisation) ─────────────────────────────────────────
-
-def compute_threshold_map(
-    rd_map:         np.ndarray,
-    guard_cells:    int   = 2,
-    training_cells: int   = 8,
-    k_rank:         float = 0.75,
-    pfa:            float = 1e-4,
-) -> np.ndarray:
-    """
-    Return a 2D array of the CFAR threshold value at every range cell
-    (same Doppler rows as rd_map).  Used to visualise the adaptive noise floor.
-
-    Returns
-    -------
-    threshold_map : float ndarray, same shape as rd_map
-                    Values outside the valid margin are set to NaN.
-    """
-    n_doppler, n_range = rd_map.shape
-    gc     = guard_cells
-    tc     = training_cells
-    margin = gc + tc
-    m      = training_cells * 2
-    k      = max(1, int(np.ceil(k_rank * m)))
-    alpha  = _cfar_alpha(k, pfa)
-
-    threshold_map = np.full_like(rd_map, np.nan, dtype=float)
-
-    for d_idx in range(n_doppler):
-        for r_idx in range(margin, n_range - margin):
-            left_cells  = rd_map[d_idx, r_idx - margin : r_idx - gc]
-            right_cells = rd_map[d_idx, r_idx + gc + 1 : r_idx + margin + 1]
-            training    = np.concatenate([left_cells, right_cells])
-            if training.size == 0:
-                continue
-            sorted_t    = np.sort(training)
-            k_idx       = min(k - 1, len(sorted_t) - 1)
-            noise_est   = sorted_t[k_idx]
-            threshold_map[d_idx, r_idx] = alpha * noise_est
-
-    return threshold_map
-
-
-# ── Single-row 1D CFAR (used by WebSocket streamer for step card) ─────────────
-
-def os_cfar_1d(
-    range_profile:  np.ndarray,
-    guard_cells:    int   = 2,
-    training_cells: int   = 8,
-    k_rank:         float = 0.75,
-    pfa:            float = 1e-4,
-) -> List[dict]:
-    """
-    1D OS-CFAR on a range profile vector.
-    Lightweight version for real-time WebSocket step streaming.
-
-    Parameters
-    ----------
-    range_profile : 1D float ndarray (linear magnitude)
-
-    Returns
-    -------
-    list of dicts: {range_bin, snr_db, power}
-    """
-    n_range = len(range_profile)
-    gc      = guard_cells
-    tc      = training_cells
-    margin  = gc + tc
-    m       = tc * 2
-    k       = max(1, int(np.ceil(k_rank * m)))
-    alpha   = _cfar_alpha(k, pfa)
-
-    detections: List[dict] = []
-
-    for r_idx in range(margin, n_range - margin):
-        cut         = range_profile[r_idx]
-        left_cells  = range_profile[r_idx - margin : r_idx - gc]
-        right_cells = range_profile[r_idx + gc + 1 : r_idx + margin + 1]
-        training    = np.concatenate([left_cells, right_cells])
-        if training.size == 0:
-            continue
-        sorted_t    = np.sort(training)
-        k_idx       = min(k - 1, len(sorted_t) - 1)
-        noise_est   = sorted_t[k_idx]
-        if noise_est < 1e-15:
-            continue
-        threshold = alpha * noise_est
-        if cut > threshold:
-            snr_db = 20.0 * np.log10(cut / noise_est)
-            detections.append({
-                "range_bin": int(r_idx),
-                "snr_db":    float(snr_db),
-                "power":     float(cut),
-            })
-
-    return _nms_1d(detections, radius=3)
-
-
-def _nms_1d(detections: List[dict], radius: int = 3) -> List[dict]:
-    """1D NMS for range-profile detections."""
-    if not detections:
-        return []
-    sorted_dets = sorted(detections, key=lambda x: x["power"], reverse=True)
-    suppressed  = [False] * len(sorted_dets)
-    kept: List[dict] = []
-    for i, det_i in enumerate(sorted_dets):
-        if suppressed[i]:
-            continue
-        kept.append(det_i)
-        for j in range(i + 1, len(sorted_dets)):
-            if suppressed[j]:
-                continue
-            if abs(det_i["range_bin"] - sorted_dets[j]["range_bin"]) <= radius:
-                suppressed[j] = True
+        kept.append(
+            Detection(
+                range_bin=int(r_bins[i]),
+                doppler_bin=int(d_bins[i]),
+                snr_db=float(10.0 * np.log10(cell_power[i] / noise[i])),
+                power=float(cell_power[i]),
+            )
+        )
+        if len(kept) == MAX_DETECTIONS:
+            break
+        range_distance = np.abs(r_bins - r_bins[i])
+        doppler_distance = np.abs(d_bins - d_bins[i])
+        # The velocity axis wraps around.
+        doppler_distance = np.minimum(doppler_distance, num_doppler - doppler_distance)
+        leak = _sidelobe_level(range_distance, window_type, MAIN_LOBE_RANGE_BINS)
+        leak = leak * _sidelobe_level(doppler_distance, "hann", MAIN_LOBE_DOPPLER_BINS)
+        alive &= cell_power > cell_power[i] * leak
     return kept

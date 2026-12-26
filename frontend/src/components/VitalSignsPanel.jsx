@@ -1,47 +1,37 @@
 'use client'
 
-import Plot from 'react-plotly.js'
+import Plot, { ChartCard, chartColors } from './Plot'
 
-export default function VitalSignsPanel({ phaseSignal, breathingSignal, theme }) {
-  const gridColor = theme === 'dark' ? '#2c2c34' : '#e8e5dc'
-  const textColor = theme === 'dark' ? '#8a8a92' : '#6b6b66'
-
-  if (!phaseSignal || phaseSignal.length === 0) {
-    return (
-      <div className="card">
-        <div className="card-title">Phase Signal</div>
-        <p className="text-[0.82rem]" style={{ color: 'var(--text-dim)' }}>
-          Raw and filtered chest-motion phase signal appears once vitals are detected.
-        </p>
-      </div>
-    )
+export default function VitalSignsPanel({ result, theme }) {
+  const card = {
+    title: 'Chest motion',
+    subtitle: 'Phase of the target, and the part of it in the breathing band',
+  }
+  const phase = result?.phase_signal
+  if (!phase) {
+    return <ChartCard {...card} height={80} placeholder="Appears for a person at rest." />
   }
 
-  const idx = phaseSignal.map((_, i) => i)
-  const rawColor = theme === 'dark' ? '#3d4148' : '#cfcabb'
-
+  const { faint, good } = chartColors(theme)
+  const seconds = phase.map((_, i) => i / result.phase_rate_hz)
+  const line = (name, y, color, width) => ({
+    type: 'scatter', mode: 'lines', name, x: seconds, y, line: { color, width },
+    hovertemplate: '%{y:.2f} rad<extra></extra>',
+  })
   return (
-    <div className="card">
-      <div className="card-title">Phase Signal</div>
-      <div className="card-subtitle">Raw chest motion vs. breathing-filtered waveform</div>
+    <ChartCard {...card}>
       <Plot
+        theme={theme}
+        height={240}
+        label="Measured phase and breathing signal over time"
+        xaxis={{ title: 'Time (s)' }}
+        yaxis={{ title: 'Phase (rad)' }}
+        legend={{ orientation: 'h', y: 1.15 }}
         data={[
-          { x: idx, y: phaseSignal, type: 'scatter', mode: 'lines', line: { color: rawColor, width: 1 }, name: 'Raw phase' },
-          { x: idx, y: breathingSignal, type: 'scatter', mode: 'lines', line: { color: '#3d6b35', width: 2 }, name: 'Breathing band' },
+          line('Measured phase', phase, faint, 1.5),
+          line('Breathing band', result.breathing_signal, good, 2),
         ]}
-        layout={{
-          autosize: true, height: 200,
-          margin: { l: 50, r: 20, t: 10, b: 35 },
-          paper_bgcolor: 'transparent', plot_bgcolor: 'transparent',
-          showlegend: true,
-          legend: { orientation: 'h', y: 1.18, font: { color: textColor, size: 10 } },
-          xaxis: { title: { text: 'Frame index', font: { color: textColor, size: 10 } }, color: textColor, gridcolor: gridColor, tickfont: { size: 9 } },
-          yaxis: { title: { text: 'Phase (rad)', font: { color: textColor, size: 10 } }, color: textColor, gridcolor: gridColor, tickfont: { size: 9 } },
-          font: { family: 'Inter' },
-        }}
-        config={{ displayModeBar: false, responsive: true }}
-        style={{ width: '100%' }}
       />
-    </div>
+    </ChartCard>
   )
 }
