@@ -1,0 +1,9 @@
+*
+!api
+!core
+!models
+!tools
+!config.py
+!main.py
+!requirements.txt
+**/__pycache__
